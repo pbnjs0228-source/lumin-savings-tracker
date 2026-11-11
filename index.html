@@ -13686,11 +13686,18 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
 
   async function localSetPayload(value){
     const key = currentCacheKey();
-    if(localStorageOk){
-      try{ window.localStorage.setItem(key, value); }
-      catch(e){ memoryStore = value; }
-    }else{
-      memoryStore = value;
+    // A memory-only fallback disappears when Android closes the app. Never report
+    // that as a successful save without telling the user.
+    if(!localStorageOk){
+      memoryStore=value;
+      throw new Error("Device storage is unavailable. Changes are temporary until you enable browser storage.");
+    }
+    try{
+      window.localStorage.setItem(key,value);
+      memoryStore=value;
+    }catch(error){
+      memoryStore=value;
+      throw new Error("Device storage is full or blocked. Free some site storage or reduce large goal images; this change is NOT safely saved on this device.");
     }
   }
 
@@ -13873,7 +13880,10 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
           if(localPayload && hasPendingCloudSync(cloudUser.uid)){
             await withCloudTimeout(cloudApi.write(cloudUser.uid,localPayload));
             lastCloudPayload=localPayload;
-            setPendingCloudSync(cloudUser.uid,false);
+            // A fresh edit can arrive during the upload. Don't clear its pending flag.
+            if((await localGetPayload())===localPayload){
+              setPendingCloudSync(cloudUser.uid,false);
+            }
             setCloudStatus("synced",cloudUser.email || "Cloud synced");
             setSyncBanner("Offline changes synced to LUMIN Cloud.");
             clearTimeout(store.get._syncBannerTimer);
@@ -13914,6 +13924,10 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
 
     async set(key,value){
       // Always commit locally first. The latest local save survives a flaky connection.
+      // Mark pending before awaiting so a quick app close cannot lose the sync marker.
+      if((cloudMode==="cloud" || cloudMode==="offline-cloud") && cloudUser){
+        markCloudWriteInFlight(cloudUser.uid);
+      }
       await localSetPayload(value);
 
       if(cloudMode === "cloud" && cloudUser && cloudApi && cloudApi.configured){
@@ -13931,9 +13945,17 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
           try{
             await withCloudTimeout(cloudApi.write(uid, value));
             lastCloudPayload = value;
-            if(cloudWritesQueued===0) setPendingCloudSync(uid,false);
-            setCloudStatus("synced", email);
-            setSyncBanner("");
+            // Confirm the EXACT latest device snapshot before claiming it synced.
+            // Older writes may complete while the user is still editing.
+            const latestDevicePayload=await localGetPayload();
+            if(cloudWritesQueued===0 && latestDevicePayload===value){
+              setPendingCloudSync(uid,false);
+              setCloudStatus("synced",email);
+              setSyncBanner("");
+            }else{
+              setPendingCloudSync(uid,true);
+              setCloudStatus("saving","More changes waiting to sync…");
+            }
           }catch(error){
             console.error("Cloud save failed", error);
             setPendingCloudSync(uid,true);
@@ -13952,7 +13974,7 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
       }else if(cloudMode === "offline-cloud" && cloudUser){
         setPendingCloudSync(cloudUser.uid,true);
       }
-      return {key,value};
+      return {key,value,cloudConfirmed:cloudMode==="cloud" && !!cloudUser && !hasPendingCloudSync(cloudUser.uid)};
     }
   };
 
@@ -13975,6 +13997,11 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
   document.addEventListener("visibilitychange", ()=>{
     if(document.visibilityState === "visible") setTimeout(retryPendingCloudSync, 500);
   });
+  // Connectivity can recover without a reliable "online" event on Samsung PWAs.
+  // Retry only pending saves; this timer makes no writes when fully synced.
+  setInterval(()=>{
+    if(document.visibilityState!=="hidden") retryPendingCloudSync();
+  },30000);
 
   function resetStateForLoad(){
     wallet = null;
@@ -15135,18 +15162,30 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
 
   async function persist(){
     try{
-      await store.set(STORAGE_KEY, serializeSave());
-      flashSaved();
-    }catch(e){ console.error("Storage error", e); }
+      const result=await store.set(STORAGE_KEY,serializeSave());
+      flashSaved(result);
+    }catch(error){
+      console.error("LUMIN save failed",error);
+      setCloudStatus("error","Save failed");
+      setSyncBanner(error && error.message ? error.message : "Couldn't save your changes. Don't close LUMIN until storage is working.",true);
+      const el=$("saveNote");
+      if(el){el.textContent="Save failed · check storage";el.classList.add("show");}
+    }
   }
 
-  function flashSaved(){
-    const el = $("saveNote");
+  function flashSaved(result){
+    const el=$("saveNote");
     if(!el) return;
-    el.textContent = "Saved · " + storageModeLabel();
+    if(cloudMode==="cloud" && cloudUser){
+      el.textContent=result && result.cloudConfirmed ? "Saved · cloud synced" : "Saved on device · cloud sync pending";
+    }else if(cloudMode==="offline-cloud"){
+      el.textContent="Saved on device · sync when online";
+    }else{
+      el.textContent="Saved · " + storageModeLabel();
+    }
     el.classList.add("show");
     clearTimeout(flashSaved._t);
-    flashSaved._t = setTimeout(()=>el.classList.remove("show"), 1800);
+    flashSaved._t=setTimeout(()=>el.classList.remove("show"),2600);
   }
 
   function friendlyAuthError(error){
@@ -15255,7 +15294,7 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
       logoutBtn.classList.remove("hidden");
       setCloudStatus(
         cloudMode==="offline-cloud" ? "error" : "synced",
-        cloudMode==="offline-cloud" ? "Offline · cached account" : (cloudUser.email || "Cloud synced")
+        cloudMode==="offline-cloud" ? "Offline · cached account" : (hasPendingCloudSync(cloudUser.uid) ? "Waiting to sync" : (cloudUser.email || "Cloud synced"))
       );
     }else{
       logoutBtn.classList.add("hidden");
@@ -15272,6 +15311,9 @@ html.lumin-modal-open #ultraBackdrop:not(.hidden){touch-action:pan-y pinch-zoom!
 
     cloudUnsubscribe = cloudApi.subscribe(cloudUser.uid, async payload=>{
       if(remoteApplyInFlight || !payload || payload === lastCloudPayload) return;
+      // The device may have unsynced edits even after a timed-out write ended.
+      // Never replace those edits with an older Firestore snapshot.
+      if(hasPendingCloudSync(cloudUser.uid)) return;
       // Firestore can echo a snapshot from before our latest write has settled.
       // Applying it would roll back the UI (including streak history), then replay
       // the loading/render animations. Keep local state authoritative while writes
