@@ -1,5 +1,5 @@
 /* LUMIN standalone install and offline shell */
-const CACHE_NAME = "lumin-shell-2026-12-31-themes-original-icon-4";
+const CACHE_NAME = "lumin-shell-2026-12-31-clear-5";
 const ASSETS = ["./", "./index.html", "./manifest.json", "./icon-192x192.png", "./icon-512x512.png", "./android-192.png", "./android-512.png", "./apple-touch-icon.png"];
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)).catch(() => {}));
